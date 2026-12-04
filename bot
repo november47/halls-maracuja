@@ -1,9 +1,9 @@
-
 import os
 import datetime
 import sqlite3
 import secrets
 import string
+import asyncio
 
 from zoneinfo import ZoneInfo
 
@@ -12,15 +12,17 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+
+# =========================================================
+# CONFIGURAÇÕES
+# =========================================================
+
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN não foi configurado no arquivo .env")
-
-
-# CONFIGURAÇÃO DOS LEMBRETES
 
 TZ = ZoneInfo("America/Cuiaba")
 
@@ -33,19 +35,26 @@ NOTIFY_CHANNEL_ID = int(os.environ["NOTIFY_CHANNEL_ID"])
 WILLIAN_CHANNEL_ID = int(os.environ["WILLIAN_CHANNEL_ID"])
 
 MSG_MANHA = "⏰ Bom dia! Hora de resgatar os pontos do Microsoft Rewards."
-MSG_TARDE = "⏰ Segunda chamada: já resgatou os pontos do Microsoft Rewards hoje?"
+MSG_TARDE = "⏰ Segunda chamada: já resgatou os pontos do Microsoft Rewards?"
 
-
-# CONTAGENS REGRESSIVAS
-
+# Contagens regressivas
 DATA_RETORNO_WILLIAN = datetime.date(2026, 12, 16)
 DATA_RETORNO_ADERSON = datetime.date(2026, 12, 30)
 
+# Desafios de xadrez
+CHESS_SOURCE_CHANNEL_ID = 1578151967417573687
+CHESS_DESTINATION_CHANNEL_ID = 1514731940501262386
 
-# SISTEMA DE PROTOCOLOS DE TICKETS
+CHESS_DB = "chess.db"
+CHESS_IMAGES_DIR = "chess_images"
 
+# Banco dos tickets
 TICKETS_DB = "tickets.db"
 
+
+# =========================================================
+# BANCO DE DADOS: TICKETS
+# =========================================================
 
 def inicializar_banco_tickets():
     with sqlite3.connect(TICKETS_DB) as conn:
@@ -87,33 +96,229 @@ def gerar_protocolo(usuario_id: int) -> str:
 inicializar_banco_tickets()
 
 
+# =========================================================
+# BANCO DE DADOS: XADREZ
+# =========================================================
+
+def inicializar_banco_xadrez():
+    os.makedirs(CHESS_IMAGES_DIR, exist_ok=True)
+
+    with sqlite3.connect(CHESS_DB) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS desafios (
+                message_id INTEGER PRIMARY KEY,
+                descricao TEXT,
+                imagem TEXT NOT NULL,
+                criado_em TEXT,
+                enviado_em TEXT,
+                destination_message_id INTEGER
+            )
+        """)
+
+
+inicializar_banco_xadrez()
+
+
+# =========================================================
 # CLASSE PRINCIPAL DO BOT
+# =========================================================
 
 class HallsBot(commands.Bot):
 
     def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True
+
         super().__init__(
             command_prefix="!",
-            intents=discord.Intents.default()
+            intents=intents
         )
 
         self.avisou_online = False
+        self.xadrez_sincronizado = asyncio.Event()
 
     async def setup_hook(self):
+        desafio_diario.start()
         lembrete_manha.start()
         lembrete_tarde.start()
         contagem_willian.start()
         contagem_aderson.start()
 
         synced = await self.tree.sync()
-
         print(f"{len(synced)} comando(s) sincronizado(s)")
 
 
 bot = HallsBot()
 
 
+# =========================================================
+# COLETA E ARMAZENAMENTO DOS DESAFIOS
+# =========================================================
+
+async def registrar_desafio(message: discord.Message):
+    if message.channel.id != CHESS_SOURCE_CHANNEL_ID:
+        return
+
+    if message.author.bot:
+        return
+
+    # Considera anexos de imagem. Usa também a extensão caso
+    # o Discord não informe o content_type.
+    extensoes_validas = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+    imagens = [
+        anexo for anexo in message.attachments
+        if (
+            (anexo.content_type and anexo.content_type.startswith("image/"))
+            or anexo.filename.lower().endswith(extensoes_validas)
+        )
+    ]
+
+    if not imagens:
+        return
+
+    # Por enquanto, registra a primeira imagem da mensagem.
+    imagem = imagens[0]
+
+    with sqlite3.connect(CHESS_DB) as conn:
+        existente = conn.execute(
+            "SELECT message_id FROM desafios WHERE message_id = ?",
+            (message.id,)
+        ).fetchone()
+
+    if existente:
+        return
+
+    extensao = os.path.splitext(imagem.filename)[1].lower()
+
+    if extensao not in extensoes_validas:
+        extensao = ".png"
+
+    caminho = os.path.join(
+        CHESS_IMAGES_DIR,
+        f"{message.id}{extensao}"
+    )
+
+    try:
+        await imagem.save(caminho)
+
+        with sqlite3.connect(CHESS_DB) as conn:
+            conn.execute("""
+                INSERT OR IGNORE INTO desafios
+                (message_id, descricao, imagem, criado_em)
+                VALUES (?, ?, ?, ?)
+            """, (
+                message.id,
+                message.content,
+                caminho,
+                message.created_at.isoformat()
+            ))
+
+        print(f"Desafio registrado: {message.id}")
+
+    except Exception as e:
+        print(f"Erro ao registrar desafio {message.id}: {e}")
+
+
+async def sincronizar_banco_xadrez():
+    try:
+        canal = (
+            bot.get_channel(CHESS_SOURCE_CHANNEL_ID)
+            or await bot.fetch_channel(CHESS_SOURCE_CHANNEL_ID)
+        )
+
+        print("Sincronizando banco de desafios...")
+
+        async for mensagem in canal.history(
+            limit=None,
+            oldest_first=True
+        ):
+            await registrar_desafio(mensagem)
+
+        print("Sincronização dos desafios concluída.")
+
+    except Exception as e:
+        print(f"Erro ao sincronizar desafios: {e}")
+
+
+# =========================================================
+# PUBLICAÇÃO DIÁRIA ÀS 09H
+# =========================================================
+
+@tasks.loop(time=datetime.time(hour=9, minute=00, tzinfo=TZ))
+async def desafio_diario():
+    try:
+        canal = (
+            bot.get_channel(CHESS_DESTINATION_CHANNEL_ID)
+            or await bot.fetch_channel(CHESS_DESTINATION_CHANNEL_ID)
+        )
+
+        with sqlite3.connect(CHESS_DB) as conn:
+            desafio = conn.execute("""
+                SELECT message_id, descricao, imagem
+                FROM desafios
+                WHERE enviado_em IS NULL
+                ORDER BY RANDOM()
+                LIMIT 1
+            """).fetchone()
+
+        if desafio is None:
+            print("Nenhum desafio disponível para hoje.")
+            return
+
+        message_id, descricao, caminho = desafio
+
+        if not os.path.exists(caminho):
+            print(f"Imagem não encontrada para o desafio {message_id}.")
+            return
+
+        texto = (
+            descricao.strip()
+            if descricao and descricao.strip()
+            else "♟️ Desafio diário de xadrez!"
+        )
+
+        mensagem_enviada = await canal.send(
+            content=texto,
+            file=discord.File(caminho)
+        )
+
+        agora = datetime.datetime.now(TZ).isoformat()
+
+        with sqlite3.connect(CHESS_DB) as conn:
+            conn.execute("""
+                UPDATE desafios
+                SET enviado_em = ?,
+                    destination_message_id = ?
+                WHERE message_id = ?
+            """, (
+                agora,
+                mensagem_enviada.id,
+                message_id
+            ))
+
+        print(f"Desafio {message_id} publicado com sucesso.")
+
+    except Exception as e:
+        print(f"Erro ao publicar desafio diário: {e}")
+
+
+@desafio_diario.before_loop
+async def esperar_sincronizacao_xadrez():
+    await bot.wait_until_ready()
+    await bot.xadrez_sincronizado.wait()
+
+
+# O listener registra o desafio, mas não o encaminha imediatamente.
+@bot.listen("on_message")
+async def receber_desafio(message: discord.Message):
+    if message.channel.id == CHESS_SOURCE_CHANNEL_ID:
+        await registrar_desafio(message)
+
+
+# =========================================================
 # ENVIO DE LEMBRETES
+# =========================================================
 
 async def enviar_lembrete(texto: str):
     try:
@@ -132,7 +337,9 @@ async def enviar_lembrete(texto: str):
         print(f"Falha ao enviar lembrete: {e}")
 
 
-# ENVIO DA CONTAGEM DO WILLIAN
+# =========================================================
+# CONTAGENS REGRESSIVAS
+# =========================================================
 
 async def enviar_contagem_willian(texto: str):
     try:
@@ -147,8 +354,6 @@ async def enviar_contagem_willian(texto: str):
         print(f"Falha ao enviar contagem do Willian: {e}")
 
 
-# ENVIO DA CONTAGEM DO ADERSON
-
 async def enviar_contagem_aderson(texto: str):
     try:
         channel = (
@@ -162,21 +367,19 @@ async def enviar_contagem_aderson(texto: str):
         print(f"Falha ao enviar contagem do Aderson: {e}")
 
 
-# LEMBRETE DA MANHÃ
+# =========================================================
+# AGENDAMENTOS
+# =========================================================
 
 @tasks.loop(time=datetime.time(hour=8, minute=0, tzinfo=TZ))
 async def lembrete_manha():
     await enviar_lembrete(MSG_MANHA)
 
 
-# LEMBRETE DA TARDE
-
 @tasks.loop(time=datetime.time(hour=15, minute=45, tzinfo=TZ))
 async def lembrete_tarde():
     await enviar_lembrete(MSG_TARDE)
 
-
-# CONTAGEM REGRESSIVA DO WILLIAN
 
 @tasks.loop(time=datetime.time(hour=14, minute=5, tzinfo=TZ))
 async def contagem_willian():
@@ -187,20 +390,15 @@ async def contagem_willian():
         mensagem = (
             f"🏖️ Faltam **{dias} dias** para o Willian voltar de férias!"
         )
-
     elif dias == 1:
         mensagem = "⏰ **AMANHÃ O WILLIAN VOLTA DE FÉRIAS!**"
-
     elif dias == 0:
         mensagem = "🚨 **O WILLIAN VOLTOU DE FÉRIAS! ACABOU A PAZ!**"
-
     else:
         return
 
     await enviar_contagem_willian(mensagem)
 
-
-# CONTAGEM REGRESSIVA DO ADERSON
 
 @tasks.loop(time=datetime.time(hour=13, minute=30, tzinfo=TZ))
 async def contagem_aderson():
@@ -211,20 +409,15 @@ async def contagem_aderson():
         mensagem = (
             f"🏖️ Faltam **{dias} dias** para o Aderson voltar de férias!"
         )
-
     elif dias == 1:
         mensagem = "⏰ **AMANHÃ O ADERSON VOLTA DE FÉRIAS!**"
-
     elif dias == 0:
         mensagem = "🚨 **O ADERSON VOLTOU DE FÉRIAS! ACABOU A PAZ!**"
-
     else:
         return
 
     await enviar_contagem_aderson(mensagem)
 
-
-# ESPERAR O BOT FICAR ONLINE
 
 @lembrete_manha.before_loop
 @lembrete_tarde.before_loop
@@ -234,11 +427,17 @@ async def esperar_bot():
     await bot.wait_until_ready()
 
 
-# AVISO DE INICIALIZAÇÃO
+# =========================================================
+# EVENTO DE INICIALIZAÇÃO
+# =========================================================
 
 @bot.event
 async def on_ready():
     print(f"Bot conectado como {bot.user}")
+
+    if not bot.xadrez_sincronizado.is_set():
+        await sincronizar_banco_xadrez()
+        bot.xadrez_sincronizado.set()
 
     if bot.avisou_online:
         return
@@ -261,7 +460,9 @@ async def on_ready():
         print(f"Falha ao deixar o bot online: {e}")
 
 
+# =========================================================
 # TRATAMENTO DE ERROS DOS COMANDOS
+# =========================================================
 
 @bot.tree.error
 async def on_app_command_error(
@@ -279,7 +480,9 @@ async def on_app_command_error(
         )
 
 
+# =========================================================
 # COMANDO DE TICKETS
+# =========================================================
 
 @bot.tree.command(
     name="ticket",
@@ -305,6 +508,8 @@ async def ticket(interaction: discord.Interaction):
         )
 
 
+# =========================================================
 # INICIALIZAÇÃO
+# =========================================================
 
 bot.run(TOKEN)
